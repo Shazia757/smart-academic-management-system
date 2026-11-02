@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import { LoadingProvider } from "@/components/common/loading-popup";
 
 export const metadata: Metadata = {
   title: "Smart Academic Management System (SAMS)",
@@ -23,7 +24,7 @@ export default function RootLayout({
         />
       </head>
       <body className="min-h-screen bg-background text-foreground antialiased font-sans selection:bg-primary/20 selection:text-primary">
-        {children}
+        <LoadingProvider>{children}</LoadingProvider>
       </body>
     </html>
   );
