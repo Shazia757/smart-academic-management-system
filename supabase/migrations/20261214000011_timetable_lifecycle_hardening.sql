@@ -280,7 +280,7 @@ BEGIN
             SELECT DISTINCT se.student_id AS user_id
             FROM public.student_enrollments AS se
             WHERE se.section_id = v_config.section_id
-              AND se.status::text = 'ENROLLED'
+              AND se.is_active = true
             UNION
             SELECT DISTINCT f.id AS user_id
             FROM public.faculty AS f
