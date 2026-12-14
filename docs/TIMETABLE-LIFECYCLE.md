@@ -85,8 +85,8 @@ The timetable persistence model comprises two core relational entities:
 | `DRAFT` | Generate & Save Draft | `GENERATED` | Insert into `timetable_generations` with `generation_number = 1`, entries inserted into `timetable_entries`. |
 | `GENERATED` | Re-generate Schedule | `GENERATED` | Sequential increment: new row created with `generation_number = 2`. Stale draft remains accessible. |
 | `GENERATED` | In-Place Draft Edit | `GENERATED` | Targeted slot updated in `timetable_entries` without bumping parent generation ID. |
-| `GENERATED` | Call `publish_timetable_generation_atomic` | `PUBLISHED` | Atomic transition: sets `is_published = true`, `published_at = NOW()`, `status = 'PUBLISHED'`. Dispatches notifications. |
-| `PUBLISHED` | Call `unpublish_timetable_generation_atomic` | `GENERATED` | Reverts `status = 'GENERATED'`, `is_published = false`. Unlocks draft editing. |
+| `GENERATED` | Call `publish_timetable_generation_atomic` | `PUBLISHED` | Atomic transition: sets the generation's `is_published = true` and `published_at`; sets the configuration's `generation_status = 'PUBLISHED'`. Dispatches notifications. |
+| `PUBLISHED` | Call `unpublish_timetable_generation_atomic` | `GENERATED` | Sets the generation's `is_published = false` and the configuration's `generation_status = 'GENERATED'`. Unlocks draft editing. |
 | `PUBLISHED` | Publish New Generation | `PUBLISHED` (New) | Old generation transitioned to superseded/archived; new generation atomically activated. |
 
 ---
