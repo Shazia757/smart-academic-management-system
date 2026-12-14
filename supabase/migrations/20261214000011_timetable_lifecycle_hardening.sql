@@ -88,7 +88,8 @@ BEGIN
         )
         INTO v_is_published
         FROM public.timetable_generations AS tg
-        WHERE tg.id = OLD.timetable_generation_id;
+        WHERE tg.id = OLD.timetable_generation_id
+        FOR UPDATE;
 
         IF COALESCE(v_is_published, false) THEN
             RAISE EXCEPTION 'Published timetable entries are immutable. Unpublish the timetable before modifying it.'
@@ -103,7 +104,8 @@ BEGIN
         )
         INTO v_is_published
         FROM public.timetable_generations AS tg
-        WHERE tg.id = NEW.timetable_generation_id;
+        WHERE tg.id = NEW.timetable_generation_id
+        FOR UPDATE;
 
         IF COALESCE(v_is_published, false) THEN
             RAISE EXCEPTION 'Cannot add or move entries into a published timetable generation.'
