@@ -47,7 +47,7 @@ The timetable scheduling and distribution lifecycle in SAMS operates as a strict
                                |
                                v
                     +-----------------------+
-                    |  8. Publish Schedule  | (Atomic Stored Procedure: publish_timetable_v2)
+                    |  8. Publish Schedule  | (Atomic Stored Procedure: publish_timetable_generation_atomic)
                     +-----------------------+
                                |
                                v
@@ -85,8 +85,8 @@ The timetable persistence model comprises two core relational entities:
 | `DRAFT` | Generate & Save Draft | `GENERATED` | Insert into `timetable_generations` with `generation_number = 1`, entries inserted into `timetable_entries`. |
 | `GENERATED` | Re-generate Schedule | `GENERATED` | Sequential increment: new row created with `generation_number = 2`. Stale draft remains accessible. |
 | `GENERATED` | In-Place Draft Edit | `GENERATED` | Targeted slot updated in `timetable_entries` without bumping parent generation ID. |
-| `GENERATED` | Call `publish_timetable_v2` | `PUBLISHED` | Atomic transition: sets `is_published = true`, `published_at = NOW()`, `status = 'PUBLISHED'`. Dispatches notifications. |
-| `PUBLISHED` | Call `unpublish_timetable_v2` | `GENERATED` | Reverts `status = 'GENERATED'`, `is_published = false`. Unlocks draft editing. |
+| `GENERATED` | Call `publish_timetable_generation_atomic` | `PUBLISHED` | Atomic transition: sets `is_published = true`, `published_at = NOW()`, `status = 'PUBLISHED'`. Dispatches notifications. |
+| `PUBLISHED` | Call `unpublish_timetable_generation_atomic` | `GENERATED` | Reverts `status = 'GENERATED'`, `is_published = false`. Unlocks draft editing. |
 | `PUBLISHED` | Publish New Generation | `PUBLISHED` (New) | Old generation transitioned to superseded/archived; new generation atomically activated. |
 
 ---
@@ -102,11 +102,11 @@ The timetable persistence model comprises two core relational entities:
 3. **Auditability**: Administrative accreditation bodies require clear, unalterable historical evidence of what schedule was in effect on any given date.
 
 ### How Immutability is Enforced
-1. **PostgreSQL Trigger Lock**: A database trigger (`trg_protect_published_timetable_entries`) intercepts `UPDATE` or `DELETE` statements on `timetable_entries`. If the associated configuration has `status = 'PUBLISHED'`, the transaction is aborted with an error:
+1. **PostgreSQL Trigger Lock**: A database trigger (`trg_guard_published_timetable_entries`) intercepts `INSERT`, `UPDATE`, and `DELETE` statements on `timetable_entries`. If the associated configuration has `status = 'PUBLISHED'`, the transaction is aborted with an error:
    ```sql
    RAISE EXCEPTION 'Cannot modify entries of a published timetable. Unpublish the timetable first or create a new draft generation.'
    ```
-2. **Server Action & API Guard**: Both `saveTimetableDraftAction` and `POST /api/timetable/drafts` verify that the target configuration is not published before executing any database mutation. If published, HTTP `409 Conflict` is returned immediately.
+2. **Server Action & API Guard**: The lifecycle server actions call transactional database RPCs. `update_timetable_draft_atomic` locks the configuration and generation, rejects published generations, validates replacement references, and replaces the entries in one transaction. Publish, unpublish, and delete similarly require their corresponding atomic RPCs; the application does not fall back to independent REST mutations.
 3. **UI State Protection**: The frontend viewer displays a solid **"Published & Immutable"** badge and disables drag-and-drop slot rescheduling controls.
 
 ---
@@ -118,7 +118,7 @@ When an institutional schedule change is unavoidable (e.g., faculty leaves, perm
 ### Method A: Unpublish, Edit, and Re-publish (Emergency Quick-Fix)
 1. Administrator navigates to `/timetable`.
 2. Selects **"Unpublish Timetable"**.
-3. Stored procedure `unpublish_timetable_v2` executes:
+3. Stored procedure `unpublish_timetable_generation_atomic` executes:
    - Sets `is_published = false`.
    - Transitions configuration status back to `GENERATED`.
    - Records the unpublish action in `public.audit_logs`.
@@ -131,4 +131,11 @@ When an institutional schedule change is unavoidable (e.g., faculty leaves, perm
 2. Clicks **"Generate New Draft Iteration"**.
 3. SAMS creates a new generation (`generation_number = n + 1`).
 4. The existing published schedule remains live and active for students and faculty while the new draft is being prepared and validated.
-5. When the new generation is published, `publish_timetable_v2` atomically supersedes the old version, records the transition in audit logs, and dispatches a notification to all stakeholders.
+5. When the new generation is published, `publish_timetable_generation_atomic` atomically supersedes the old version, records the transition in audit logs, and dispatches a notification to all stakeholders.
+
+
+## 5. Database lifecycle hardening (Migration 011)
+
+Migration `20261214000011_timetable_lifecycle_hardening.sql` reconciles the publication columns with legacy metadata, ensures at most one published generation per configuration, adds the published-entry guard trigger, and defines `update_timetable_draft_atomic`.
+
+Migration 011 does not replace the OR-Tools solver or the generation persistence RPC from Migration 007. Apply it only after reviewing the live schema and confirming that the live database matches the migration prerequisites. The migration has not been applied to the production database as part of this repository change.
