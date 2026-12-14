@@ -824,26 +824,21 @@ export async function publishTimetableAction(
     const caller = await requireAnyRole(ADMIN_ROLES);
     const validation = PublishTimetableSchema.safeParse(rawInput);
     if (!validation.success) {
-      return {
-        success: false,
-        error: validation.error.errors[0]?.message || "Invalid publish request.",
-      };
+      return { success: false, error: validation.error.errors[0]?.message || "Invalid publish request." };
     }
 
     const { generation_id, notify } = validation.data;
     const supabase = await createServerSupabaseClient();
 
-    // 1. Fetch generation record and verify existence
     const { data: gen, error: genError } = await supabase
       .from("timetable_generations")
-      .select("*")
+      .select("id, status, timetable_configuration_id")
       .eq("id", generation_id)
       .single();
 
     if (genError || !gen) {
       return { success: false, error: "Timetable generation not found." };
     }
-
     if (gen.status !== "COMPLETED") {
       return {
         success: false,
@@ -851,28 +846,28 @@ export async function publishTimetableAction(
       };
     }
 
-    // 2. Fetch associated configuration
     const { data: config, error: cfgError } = await supabase
       .from("timetable_configurations")
-      .select("*, section:class_sections(id, name)")
+      .select("id, section_id, is_active")
       .eq("id", gen.timetable_configuration_id)
       .single();
 
     if (cfgError || !config) {
       return { success: false, error: "Referenced timetable configuration not found." };
     }
-
     if (!config.is_active) {
       return { success: false, error: "Cannot publish timetable for an inactive configuration." };
     }
 
-    // 3. Pre-publish validation check: verify zero HARD conflicts
     const { data: entries, error: entError } = await supabase
       .from("timetable_entries")
       .select("*, period:timetable_periods(id, day_of_week, period_number)")
       .eq("timetable_generation_id", generation_id);
 
-    if (entError || !entries || entries.length === 0) {
+    if (entError) {
+      return { success: false, error: entError.message || "Failed to load timetable entries." };
+    }
+    if (!entries || entries.length === 0) {
       return { success: false, error: "Cannot publish timetable with zero scheduled entries." };
     }
 
@@ -906,112 +901,35 @@ export async function publishTimetableAction(
     const hardConflicts = validationReport.conflicts.filter((c) => c.severity === "HARD");
     if (hardConflicts.length > 0) {
       const conflictSummary = hardConflicts.map((c) => c.message).slice(0, 3).join("; ");
+      return { success: false, error: `Cannot publish timetable with unresolved critical conflicts: ${conflictSummary}` };
+    }
+
+    // No non-transactional fallback: the database RPC is the only publish path.
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      "publish_timetable_generation_atomic",
+      { p_generation_id: generation_id, p_notify: notify }
+    );
+
+    if (rpcError || !rpcData) {
       return {
         success: false,
-        error: `Cannot publish timetable with unresolved critical conflicts: ${conflictSummary}`,
+        error: rpcError?.message || "The database did not confirm timetable publication. No success was reported.",
       };
     }
 
-    const now = new Date().toISOString();
-    const publisherName = `${caller.first_name || ""} ${caller.last_name || ""}`.trim() || caller.email || "Administrator";
+    const result = rpcData as {
+      published_at?: string;
+      publisher_name?: string;
+      notifications_sent?: number;
+    };
+    const publishedAt = result.published_at || new Date().toISOString();
+    const publisherName =
+      result.publisher_name ||
+      `${caller.first_name || ""} ${caller.last_name || ""}`.trim() ||
+      caller.email ||
+      "Administrator";
+    const notificationsSent = result.notifications_sent ?? 0;
 
-    // 4. Try atomic RPC first
-    let notificationsSent = 0;
-    const { data: rpcData, error: rpcError } = await supabase.rpc("publish_timetable_generation_atomic", {
-      p_generation_id: generation_id,
-      p_notify: notify ?? true,
-    });
-
-    if (!rpcError && rpcData) {
-      notificationsSent = (rpcData as any).notifications_sent ?? 0;
-    } else {
-      // Direct transactional-safe queries fallback if RPC migration not yet applied
-      // A. Archive previous published generations for this configuration in metadata
-      const { data: otherGens } = await supabase
-        .from("timetable_generations")
-        .select("id, metadata")
-        .eq("timetable_configuration_id", config.id)
-        .neq("id", generation_id);
-
-      for (const og of otherGens || []) {
-        const ogMeta = {
-          ...(typeof og.metadata === "object" && og.metadata ? og.metadata : {}),
-          is_published: false,
-          archived_at: now,
-        };
-        await supabase
-          .from("timetable_generations")
-          .update({ metadata: ogMeta })
-          .eq("id", og.id);
-      }
-
-      // B. Mark target generation as published in metadata
-      const updatedMeta = {
-        ...(typeof gen.metadata === "object" && gen.metadata ? gen.metadata : {}),
-        is_published: true,
-        published_at: now,
-        published_by: caller.id,
-        publisher_name: publisherName,
-        archived_at: null,
-      };
-
-      await supabase
-        .from("timetable_generations")
-        .update({
-          metadata: updatedMeta,
-        })
-        .eq("id", generation_id);
-
-      // C. Update configuration status to PUBLISHED
-      await supabase
-        .from("timetable_configurations")
-        .update({
-          generation_status: "PUBLISHED",
-          updated_at: now,
-        })
-        .eq("id", config.id);
-
-      // D. Send Notifications
-      if (notify !== false) {
-        try {
-          const sectionName = config.section?.name || "your class section";
-          // Get students
-          const { data: students } = await supabase
-            .from("students")
-            .select("id")
-            .eq("current_section_id", config.section_id)
-            .eq("is_active", true);
-
-          // Get faculty
-          const { data: facultySubs } = await supabase
-            .from("faculty_subjects")
-            .select("faculty_id")
-            .eq("section_id", config.section_id);
-
-          const studentUserIds = (students || []).map((s) => s.id);
-          const facultyUserIds = Array.from(new Set((facultySubs || []).map((f) => f.faculty_id)));
-          const allTargetUserIds = Array.from(new Set([...studentUserIds, ...facultyUserIds]));
-
-          if (allTargetUserIds.length > 0) {
-            const notifRows = allTargetUserIds.map((userId) => ({
-              user_id: userId,
-              title: "Official Timetable Published",
-              message: `The official timetable schedule for ${sectionName} has been published and is now active.`,
-              type: "TIMETABLE_UPDATE",
-              is_read: false,
-              action_url: "/timetable",
-            }));
-
-            const { count } = await supabase.from("notifications").insert(notifRows);
-            notificationsSent = count ?? notifRows.length;
-          }
-        } catch {
-          // Notification errors must not rollback publication
-        }
-      }
-    }
-
-    // 5. Audit Log Success
     try {
       await recordAuditLog({
         action: "PUBLISH_TIMETABLE",
@@ -1020,14 +938,14 @@ export async function publishTimetableAction(
         newValues: {
           configuration_id: config.id,
           section_id: config.section_id,
-          published_at: now,
+          published_at: publishedAt,
           published_by: caller.id,
           notifications_sent: notificationsSent,
         },
         userId: caller.id,
       });
     } catch {
-      // Safe swallow
+      // Audit logging is best-effort and must not reverse a committed publication.
     }
 
     revalidatePath("/timetable");
@@ -1039,7 +957,7 @@ export async function publishTimetableAction(
       data: {
         generation_id,
         is_published: true,
-        published_at: now,
+        published_at: publishedAt,
         publisher_name: publisherName,
         notifications_sent: notificationsSent,
       },
@@ -1066,45 +984,17 @@ export async function unpublishTimetableAction(
 
     const { generation_id } = validation.data;
     const supabase = await createServerSupabaseClient();
-    const now = new Date().toISOString();
 
-    const { data: gen, error: genError } = await supabase
-      .from("timetable_generations")
-      .select("id, timetable_configuration_id, metadata")
-      .eq("id", generation_id)
-      .single();
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      "unpublish_timetable_generation_atomic",
+      { p_generation_id: generation_id }
+    );
 
-    if (genError || !gen) {
-      return { success: false, error: "Timetable generation not found." };
-    }
-
-    // Try atomic RPC
-    const { error: rpcError } = await supabase.rpc("unpublish_timetable_generation_atomic", {
-      p_generation_id: generation_id,
-    });
-
-    if (rpcError) {
-      // Direct fallback
-      const updatedMeta = {
-        ...(typeof gen.metadata === "object" && gen.metadata ? gen.metadata : {}),
-        is_published: false,
-        archived_at: now,
+    if (rpcError || !rpcData) {
+      return {
+        success: false,
+        error: rpcError?.message || "The database did not confirm timetable unpublishing.",
       };
-
-      await supabase
-        .from("timetable_generations")
-        .update({
-          metadata: updatedMeta,
-        })
-        .eq("id", generation_id);
-
-      await supabase
-        .from("timetable_configurations")
-        .update({
-          generation_status: "GENERATED",
-          updated_at: now,
-        })
-        .eq("id", gen.timetable_configuration_id);
     }
 
     try {
@@ -1112,21 +1002,18 @@ export async function unpublishTimetableAction(
         action: "UNPUBLISH_TIMETABLE",
         entityName: "timetable_generations",
         entityId: generation_id,
-        newValues: { unpublish_timestamp: now },
+        newValues: { unpublish_timestamp: new Date().toISOString() },
         userId: caller.id,
       });
     } catch {
-      // Safe swallow
+      // Audit logging is best-effort after the committed database operation.
     }
 
     revalidatePath("/timetable");
     revalidatePath("/timetable/generate");
     revalidatePath("/timetable/configuration");
 
-    return {
-      success: true,
-      data: { generation_id, is_published: false },
-    };
+    return { success: true, data: { generation_id, is_published: false } };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "An unexpected error occurred while unpublishing timetable.";
     return { success: false, error: message };
@@ -1152,7 +1039,7 @@ export async function deleteTimetableGenerationAction(
 
     const { data: gen, error: genError } = await supabase
       .from("timetable_generations")
-      .select("id, timetable_configuration_id, metadata")
+      .select("id, timetable_configuration_id")
       .eq("id", generation_id)
       .single();
 
@@ -1160,35 +1047,17 @@ export async function deleteTimetableGenerationAction(
       return { success: false, error: "Timetable generation not found." };
     }
 
-    const isPublished = (gen as any).is_published === true || (gen.metadata as any)?.is_published === true;
-    if (isPublished) {
+    // No direct-delete fallback: database guards and the atomic RPC are authoritative.
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      "delete_timetable_generation_atomic",
+      { p_generation_id: generation_id }
+    );
+
+    if (rpcError || !rpcData) {
       return {
         success: false,
-        error: "Cannot delete a published timetable. Please unpublish or archive it first.",
+        error: rpcError?.message || "The database did not confirm timetable deletion.",
       };
-    }
-
-    // Try atomic RPC
-    const { error: rpcError } = await supabase.rpc("delete_timetable_generation_atomic", {
-      p_generation_id: generation_id,
-    });
-
-    if (rpcError) {
-      // Direct deletion fallback
-      await supabase.from("timetable_entries").delete().eq("timetable_generation_id", generation_id);
-      await supabase.from("timetable_generations").delete().eq("id", generation_id);
-
-      const { count } = await supabase
-        .from("timetable_generations")
-        .select("*", { count: "exact", head: true })
-        .eq("timetable_configuration_id", gen.timetable_configuration_id);
-
-      if (count === 0) {
-        await supabase
-          .from("timetable_configurations")
-          .update({ generation_status: "DRAFT" })
-          .eq("id", gen.timetable_configuration_id);
-      }
     }
 
     try {
@@ -1200,16 +1069,13 @@ export async function deleteTimetableGenerationAction(
         userId: caller.id,
       });
     } catch {
-      // Safe swallow
+      // Audit logging is best-effort after the committed database operation.
     }
 
     revalidatePath("/timetable/generate");
     revalidatePath("/timetable/configuration");
 
-    return {
-      success: true,
-      data: { generation_id, deleted: true },
-    };
+    return { success: true, data: { generation_id, deleted: true } };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "An unexpected error occurred while deleting timetable.";
     return { success: false, error: message };
@@ -1233,74 +1099,49 @@ export async function updateTimetableDraftAction(
     const { generation_id, entries } = validation.data;
     const supabase = await createServerSupabaseClient();
 
-    const { data: gen, error: genError } = await supabase
-      .from("timetable_generations")
-      .select("id, timetable_configuration_id, metadata")
-      .eq("id", generation_id)
-      .single();
+    const rpcEntries = entries.map((entry) => ({
+      subject_id: entry.subject_id,
+      faculty_id: entry.faculty_id,
+      classroom_id: entry.classroom_id,
+      timetable_period_id: entry.timetable_period_id,
+      occurrence_index: entry.occurrence_index,
+      session_type: entry.session_type,
+      is_lab: entry.is_lab,
+      notes: entry.notes ?? null,
+    }));
 
-    if (genError || !gen) {
-      return { success: false, error: "Timetable generation not found." };
-    }
+    // The RPC locks the configuration and generation, checks publication state,
+    // validates references, then replaces the entry set in one transaction.
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      "update_timetable_draft_atomic",
+      { p_generation_id: generation_id, p_entries: rpcEntries }
+    );
 
-    const isPublished = (gen as any).is_published === true || (gen.metadata as any)?.is_published === true;
-    if (isPublished) {
+    if (rpcError || !rpcData) {
       return {
         success: false,
-        error: "Published timetables cannot be modified. Unpublish or create a new draft version.",
+        error: rpcError?.message || "The database did not confirm the draft update.",
       };
     }
 
-    // Fetch configuration section_id
-    const { data: config } = await supabase
-      .from("timetable_configurations")
-      .select("section_id")
-      .eq("id", gen.timetable_configuration_id)
-      .single();
-
-    const sectionId = config?.section_id;
-    if (!sectionId) {
-      return { success: false, error: "Configuration section not found." };
-    }
-
-    // Delete existing entries and re-insert new entries atomically
-    await supabase.from("timetable_entries").delete().eq("timetable_generation_id", generation_id);
-
-    const rowsToInsert = entries.map((e) => ({
-      timetable_generation_id: generation_id,
-      section_id: sectionId,
-      subject_id: e.subject_id,
-      faculty_id: e.faculty_id,
-      classroom_id: e.classroom_id,
-      timetable_period_id: e.timetable_period_id,
-      occurrence_index: e.occurrence_index,
-      session_type: e.session_type,
-      is_lab: e.is_lab,
-      notes: e.notes || null,
-    }));
-
-    const { error: insertErr } = await supabase.from("timetable_entries").insert(rowsToInsert);
-    if (insertErr) {
-      return { success: false, error: insertErr.message || "Failed to update timetable entries." };
-    }
+    const result = rpcData as { updated_count?: number };
+    const updatedCount = result.updated_count ?? entries.length;
 
     try {
       await recordAuditLog({
         action: "UPDATE_TIMETABLE_DRAFT",
         entityName: "timetable_generations",
         entityId: generation_id,
-        newValues: { entries_count: rowsToInsert.length },
+        newValues: { entries_count: updatedCount },
         userId: caller.id,
       });
     } catch {
-      // Safe swallow
+      // Audit logging is best-effort after the committed database operation.
     }
 
     revalidatePath("/timetable/generate");
-    return {
-      success: true,
-      data: { generation_id, updated_count: rowsToInsert.length },
-    };
+    revalidatePath("/timetable");
+    return { success: true, data: { generation_id, updated_count: updatedCount } };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "An unexpected error occurred while updating draft.";
     return { success: false, error: message };
