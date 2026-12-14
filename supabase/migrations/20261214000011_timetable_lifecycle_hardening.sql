@@ -25,7 +25,8 @@ ALTER TABLE public.timetable_configurations
 -- Avoid unsafe text-to-boolean casts when older metadata contains malformed values.
 UPDATE public.timetable_generations
 SET is_published = (lower(btrim(metadata->>'is_published')) = 'true')
-WHERE metadata ? 'is_published';
+WHERE is_published IS FALSE
+  AND metadata ? 'is_published';
 
 -- Keep at most one published generation per configuration. When legacy metadata
 -- contains multiple published flags, retain the most recently published record.
